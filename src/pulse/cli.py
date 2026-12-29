@@ -21,6 +21,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    # httpx logs request URLs at INFO, and the Telegram URL contains the bot token.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     Path(args.db).parent.mkdir(parents=True, exist_ok=True)
     with Store(args.db) as store:
         path = run_digest(store, default_collectors(), args.out, limit=args.limit)
