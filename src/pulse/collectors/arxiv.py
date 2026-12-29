@@ -11,6 +11,7 @@ from pulse.models import Item
 
 API_URL = "https://export.arxiv.org/api/query"
 USER_AGENT = "pulse/0.1"
+TIMEOUT = 60
 _ATOM = "http://www.w3.org/2005/Atom"
 _NS = {"atom": _ATOM}
 
@@ -22,24 +23,35 @@ def fetch_recent(
 ) -> list[Item]:
     """Return recent papers in `categories`, newest submission first (at most `max_results`)."""
     if client is None:
-        with httpx.Client(timeout=30, headers={"User-Agent": USER_AGENT}) as own_client:
+        with httpx.Client(timeout=TIMEOUT, headers={"User-Agent": USER_AGENT}) as own_client:
             return _fetch_recent(categories, max_results, own_client)
     return _fetch_recent(categories, max_results, client)
+
+
+def _get(client: httpx.Client, params: dict[str, str | int]) -> httpx.Response:
+    """GET the query, retrying once if the request times out."""
+    try:
+        return client.get(
+            API_URL, params=params, headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT
+        )
+    except httpx.TimeoutException:
+        return client.get(
+            API_URL, params=params, headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT
+        )
 
 
 def _fetch_recent(
     categories: tuple[str, ...], max_results: int, client: httpx.Client
 ) -> list[Item]:
-    resp = client.get(
-        API_URL,
-        params={
+    resp = _get(
+        client,
+        {
             "search_query": " OR ".join(f"cat:{category}" for category in categories),
             "start": 0,
             "max_results": max_results,
             "sortBy": "submittedDate",
             "sortOrder": "descending",
         },
-        headers={"User-Agent": USER_AGENT},
     )
     resp.raise_for_status()
     return _parse_feed(resp.text)

@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
+import pytest
 
 from pulse.collectors.arxiv import fetch_recent
 
@@ -57,6 +58,7 @@ def test_one_request_sorted_by_submission_date():
     assert request.url.params["sortBy"] == "submittedDate"
     assert request.url.params["sortOrder"] == "descending"
     assert request.headers["user-agent"] == "pulse/0.1"
+    assert request.extensions["timeout"]["read"] == 60
 
 
 def test_default_categories_and_max_results():
@@ -68,3 +70,31 @@ def test_default_categories_and_max_results():
         "cat:cs.LG OR cat:cs.AI OR cat:cs.CL OR cat:stat.ML OR cat:cs.CV"
     )
     assert request.url.params["max_results"] == "200"
+
+
+def test_retries_once_after_timeout():
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("The read operation timed out")
+        return httpx.Response(200, content=FIXTURE)
+
+    items = fetch_recent(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert len(calls) == 2
+    assert len(items) == 2
+
+
+def test_second_timeout_raises():
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.ReadTimeout("The read operation timed out")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(httpx.ReadTimeout):
+        fetch_recent(client=client)
+    assert calls == 2
