@@ -60,24 +60,24 @@ def test_select_cutoff_falls_back_to_first_seen():
 
 
 def test_select_gives_each_source_its_slots():
-    items = [src(f"hn{n}", "hn", n) for n in range(1, 9)]
-    items += [src(f"ax{n}", "arxiv", 20 + n) for n in range(1, 6)]
-    items += [src(f"rs{n}", "rss", 30 + n) for n in range(1, 6)]
+    items = [src(f"hn{n}", "hn", n) for n in range(1, 13)]
+    items += [src(f"ax{n}", "arxiv", 20 + n) for n in range(1, 10)]
+    items += [src(f"rs{n}", "rss", 30 + n) for n in range(1, 10)]
     got = select(items, NOW)
-    assert len(got) == 10
-    assert sum(i.source == "hn" for i in got) == 4
-    assert sum(i.source == "arxiv" for i in got) == 3
-    assert sum(i.source == "rss" for i in got) == 3
-    assert "hn5" not in titles(got) and "hn4" in titles(got)
+    assert len(got) == 20
+    assert sum(i.source == "hn" for i in got) == 8
+    assert sum(i.source == "arxiv" for i in got) == 6
+    assert sum(i.source == "rss" for i in got) == 6
+    assert "hn9" not in titles(got) and "hn8" in titles(got)
 
 
 def test_select_fills_empty_slots_from_best_remaining():
-    items = [src(f"hn{n}", "hn", n) for n in range(1, 9)]
+    items = [src(f"hn{n}", "hn", n) for n in range(1, 16)]
     items += [src("ax1", "arxiv", 20)]
     got = select(items, NOW)
-    assert len(got) == 9
+    assert len(got) == 16
     assert "ax1" in titles(got)
-    assert sum(i.source == "hn" for i in got) == 8
+    assert sum(i.source == "hn" for i in got) == 15
     assert titles(select([*items, src("rs1", "rss", 40)], NOW))[-1] == "rs1"
 
 
@@ -173,3 +173,45 @@ def test_cli_digest(tmp_path, monkeypatch):
     code = main(["digest", "--db", str(tmp_path / "d" / "p.db"), "--out", str(tmp_path / "o")])
     assert code == 0
     assert len(list((tmp_path / "o").glob("*.md"))) == 1
+
+
+def test_run_digest_slot_file_names(tmp_path):
+    with Store(tmp_path / "t.db") as store:
+        path = run_digest(
+            store,
+            {"x": lambda: [item("a")]},
+            tmp_path / "out",
+            date(2026, 11, 20),
+            2,
+            NOW,
+            slot="morning",
+        )
+    assert path == tmp_path / "out" / "2026-11-20-morning.md"
+    assert path.read_text().startswith("# Pulse digest 2026-11-20 morning")
+
+
+def test_run_digest_skip_applies_per_slot(tmp_path):
+    items = [item("a", 3), item("b", 2)]
+    day = date(2026, 11, 20)
+    out = tmp_path / "out"
+    with Store(tmp_path / "t.db") as store:
+        first = run_digest(store, {"x": lambda: items}, out, day, 1, NOW, slot="morning")
+        text = first.read_text()
+        assert run_digest(store, {"x": lambda: items}, out, day, 1, NOW, slot="morning") == first
+        assert first.read_text() == text
+        afternoon = run_digest(store, {"x": lambda: items}, out, day, 1, NOW, slot="afternoon")
+    assert afternoon.exists() and afternoon != first
+
+
+def test_run_digest_no_repeats_across_slots(tmp_path):
+    items = [item("a", 3), item("b", 2), item("c", 1)]
+    day = date(2026, 11, 20)
+    out = tmp_path / "out"
+    with Store(tmp_path / "t.db") as store:
+        texts = [
+            run_digest(store, {"x": lambda: items}, out, day, 2, NOW, slot=s).read_text()
+            for s in ("morning", "afternoon", "night")
+        ]
+    assert "[c]" in texts[0] and "[b]" in texts[0]
+    assert "[a]" in texts[1] and "[b]" not in texts[1] and "[c]" not in texts[1]
+    assert "[a]" not in texts[2] and "No new items" in texts[2]
