@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import httpx
 
@@ -15,8 +15,11 @@ log = logging.getLogger(__name__)
 
 API_URL = "https://api.telegram.org/bot{token}/sendMessage"
 MAX_LENGTH = 4096
-# Telegram allows about 30 messages per second; stay well below that.
-SEND_DELAY = 0.1
+# Telegram advises at most one message per second in a single chat.
+SEND_DELAY = 1.0
+MAX_RETRIES = 3
+# Used when a 429 response has no usable retry_after value.
+_DEFAULT_RETRY_AFTER = 1.0
 _TEXT_MAX = 300
 
 
@@ -41,6 +44,15 @@ def format_message(item: Item) -> str:
     return f"{title[: room // 2]}\n{url}\n{detail[: room - room // 2]}"[:MAX_LENGTH]
 
 
+def _retry_after(response: httpx.Response) -> float:
+    """Seconds Telegram asks us to wait, from `parameters.retry_after` in the body."""
+    try:
+        value = response.json()["parameters"]["retry_after"]
+        return max(float(value), 0.0)
+    except (ValueError, KeyError, TypeError):
+        return _DEFAULT_RETRY_AFTER
+
+
 def send_items(
     items: Sequence[Item],
     client: httpx.Client | None = None,
@@ -48,9 +60,12 @@ def send_items(
     token: str | None = None,
     chat_id: str | None = None,
     delay: float = SEND_DELAY,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     """Send one message per item; return how many were delivered.
 
+    Waits `delay` seconds between messages. On HTTP 429 it waits the `retry_after`
+    seconds Telegram returns and retries, up to `MAX_RETRIES` times per message.
     Skips when `TELEGRAM_BOT_TOKEN` or `TELEGRAM_CHAT_ID` is unset. A failed send is
     logged and the remaining items are still sent.
     """
@@ -68,14 +83,22 @@ def send_items(
     try:
         for n, item in enumerate(items):
             if n:
-                time.sleep(delay)
+                sleep(delay)
             payload = {
                 "chat_id": chat_id,
                 "text": format_message(item),
                 "disable_web_page_preview": True,
             }
             try:
-                client.post(API_URL.format(token=token), json=payload).raise_for_status()
+                response = client.post(API_URL.format(token=token), json=payload)
+                for _ in range(MAX_RETRIES):
+                    if response.status_code != 429:
+                        break
+                    wait = _retry_after(response)
+                    log.warning("telegram rate limited, retrying in %.1fs", wait)
+                    sleep(wait)
+                    response = client.post(API_URL.format(token=token), json=payload)
+                response.raise_for_status()
                 sent += 1
             except httpx.HTTPStatusError as exc:
                 # Do not log the exception text: it contains the URL with the bot token.

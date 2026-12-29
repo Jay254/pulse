@@ -96,6 +96,75 @@ def test_failed_send_is_logged_without_token_and_does_not_stop(caplog):
     assert "SECRET" not in caplog.text
 
 
+def test_messages_are_paced_one_per_second():
+    sleeps = []
+
+    def handler(request):
+        return httpx.Response(200, json={"ok": True})
+
+    items = [make(url=f"https://example.com/{n}") for n in range(3)]
+    sent = send_items(items, client_with(handler), token="T", chat_id="1", sleep=sleeps.append)
+    assert sent == 3
+    assert sleeps == [1.0, 1.0]
+
+
+def rate_limited(retry_after):
+    return httpx.Response(
+        429,
+        json={"ok": False, "error_code": 429, "parameters": {"retry_after": retry_after}},
+    )
+
+
+def test_429_waits_retry_after_then_retries():
+    sleeps = []
+    count = {"n": 0}
+
+    def handler(request):
+        count["n"] += 1
+        if count["n"] == 1:
+            return rate_limited(7)
+        return httpx.Response(200, json={"ok": True})
+
+    sent = send_items([make()], client_with(handler), token="T", chat_id="1", sleep=sleeps.append)
+    assert sent == 1
+    assert count["n"] == 2
+    assert sleeps == [7.0]
+
+
+def test_429_gives_up_after_three_retries(caplog):
+    sleeps = []
+    count = {"n": 0}
+
+    def handler(request):
+        count["n"] += 1
+        return rate_limited(2)
+
+    with caplog.at_level(logging.WARNING):
+        sent = send_items(
+            [make()], client_with(handler), token="SECRET", chat_id="1", sleep=sleeps.append
+        )
+    assert sent == 0
+    assert count["n"] == 4
+    assert sleeps == [2.0, 2.0, 2.0]
+    assert "HTTP 429" in caplog.text
+    assert "SECRET" not in caplog.text
+
+
+def test_429_without_retry_after_uses_default_wait():
+    sleeps = []
+    count = {"n": 0}
+
+    def handler(request):
+        count["n"] += 1
+        if count["n"] == 1:
+            return httpx.Response(429, text="slow down")
+        return httpx.Response(200, json={"ok": True})
+
+    sent = send_items([make()], client_with(handler), token="T", chat_id="1", sleep=sleeps.append)
+    assert sent == 1
+    assert sleeps == [1.0]
+
+
 def test_network_error_is_logged(caplog):
     def handler(request):
         raise httpx.ConnectError("boom", request=request)
