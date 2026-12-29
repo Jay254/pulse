@@ -31,7 +31,11 @@ jobs:
             git archive FETCH_HEAD | tar -x -C state
           fi
 
-      - run: uv run pulse digest --db state/pulse.db --out state/digests
+      - name: Build and send digest
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: uv run pulse digest --db state/pulse.db --out state/digests
 
       # Replace the data branch with one commit holding the current files, so its history
       # does not grow by one database copy per day.
