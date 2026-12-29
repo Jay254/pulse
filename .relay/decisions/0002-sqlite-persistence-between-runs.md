@@ -22,3 +22,17 @@ is one digest of repeated items. Runs are serialized by a `concurrency` group so
 cannot overwrite each other.
 Writing digests to `main` was rejected: branch protection requires a PR and passing CI for every
 change, and daily bot commits would fill the history. Read digests on the `data` branch.
+
+**Update, encryption:** the repo is public and the database holds the owner's ratings, so the
+`data` branch stores a single file, `state.tar.gz.enc`: `pulse.db` and `digests/` packed with
+`tar` and encrypted with `openssl enc -aes-256-cbc -pbkdf2 -iter 600000`, using the
+`PULSE_DATA_KEY` secret. The owner keeps a copy of the key to read the data locally. If the key
+is lost, the data is lost; the job fails instead of saving unencrypted data when the key is
+missing. To unpack locally (Git Bash):
+
+```
+git fetch origin data
+git show origin/data:state.tar.gz.enc \
+  | openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:PULSE_DATA_KEY \
+  | tar -xz -C state
+```
