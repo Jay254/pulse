@@ -18,7 +18,8 @@ from pulse.store import Store
 
 log = logging.getLogger(__name__)
 
-DEFAULT_LIMIT = 10
+DEFAULT_LIMIT = 20
+SLOT_NAMES = ("morning", "afternoon", "night")
 _LINE_MAX = 200
 # Each extra source that saw an item makes it rank as if it were this much newer.
 _MULTI_SOURCE_BOOST = timedelta(hours=24)
@@ -26,7 +27,7 @@ _MULTI_SOURCE_BOOST = timedelta(hours=24)
 # Items older than this are never picked; they stay in the store.
 MAX_AGE = timedelta(days=3)
 # Digest slots per source, in fill order. Unused slots go to the best remaining items.
-SLOTS: dict[str, int] = {"hn": 4, "arxiv": 3, "rss": 3}
+SLOTS: dict[str, int] = {"hn": 8, "arxiv": 6, "rss": 6}
 
 Collector = Callable[[], list[Item]]
 
@@ -107,9 +108,10 @@ def _escape(text: str) -> str:
     return re.sub(r"([\\\[\]])", r"\\\1", " ".join(text.split()))
 
 
-def render(items: Sequence[Item], day: date) -> str:
+def render(items: Sequence[Item], day: date, slot: str | None = None) -> str:
     """Render the digest as markdown: title, sources, link, one line of text."""
-    lines = [f"# Pulse digest {day.isoformat()}", ""]
+    title = f"{day.isoformat()} {slot}" if slot else day.isoformat()
+    lines = [f"# Pulse digest {title}", ""]
     if not items:
         lines.append("No new items today.")
     for n, item in enumerate(items, start=1):
@@ -139,21 +141,25 @@ def run_digest(
     limit: int = DEFAULT_LIMIT,
     now: datetime | None = None,
     notify: Callable[[Sequence[Item]], object] | None = telegram.send_items,
+    slot: str | None = None,
 ) -> Path:
     """Collect, store, pick up to `limit` unsent items, write the file, mark them sent,
     then pass them to `notify` (Telegram by default; a failure there is logged only).
 
-    If the file for `day` already exists, return it without collecting or marking anything.
+    With a `slot`, the file is `<day>-<slot>.md`; without one it is `<day>.md`. If the file
+    already exists, return it without collecting or marking anything. Items marked sent by an
+    earlier slot are never picked again.
     """
     day = day or datetime.now(UTC).date()
-    path = Path(out_dir) / f"{day.isoformat()}.md"
+    name = f"{day.isoformat()}-{slot}" if slot else day.isoformat()
+    path = Path(out_dir) / f"{name}.md"
     if path.exists():
-        log.info("digest for %s already exists, skipping", day.isoformat())
+        log.info("digest %s already exists, skipping", name)
         return path
     store.upsert(collect(collectors))
     picked = select(store.unsent(-1), now or datetime.now(UTC), limit)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render(picked, day), encoding="utf-8")
+    path.write_text(render(picked, day, slot), encoding="utf-8")
     store.mark_sent(item.key for item in picked)
     if notify is not None:
         try:
