@@ -1,9 +1,19 @@
 name: Digest
 
 on:
+  # Off the top of the hour, when GitHub delays fewer scheduled jobs. Times are UTC;
+  # EAT is UTC+3. Each schedule maps to a slot in the "Build and send digest" step.
   schedule:
-    - cron: "0 4 * * *" # 07:00 EAT
+    - cron: "17 4 * * *" # morning, 07:17 EAT
+    - cron: "17 10 * * *" # afternoon, 13:17 EAT
+    - cron: "17 16 * * *" # night, 19:17 EAT
   workflow_dispatch:
+    inputs:
+      slot:
+        description: Digest slot
+        type: choice
+        options: [morning, afternoon, night]
+        default: morning
 
 permissions: {}
 
@@ -54,7 +64,18 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: uv run pulse digest --db state/pulse.db --out state/digests
+          SCHEDULE: ${{ github.event.schedule }}
+          INPUT_SLOT: ${{ inputs.slot }}
+        run: |
+          # Pick the slot from the schedule that fired, not the clock, because GitHub can
+          # start scheduled runs hours late.
+          case "$SCHEDULE" in
+            "17 4 * * *") slot=morning ;;
+            "17 10 * * *") slot=afternoon ;;
+            "17 16 * * *") slot=night ;;
+            *) slot="$INPUT_SLOT" ;;
+          esac
+          uv run pulse digest --db state/pulse.db --out state/digests --slot "$slot"
 
       # Replace the data branch with one commit holding the encrypted files, so its history
       # does not grow by one database copy per day.
