@@ -11,6 +11,7 @@ from pathlib import Path
 
 import httpx
 
+from pulse import telegram
 from pulse.collectors import arxiv, hn, rss
 from pulse.models import Item
 from pulse.store import Store
@@ -137,8 +138,10 @@ def run_digest(
     day: date | None = None,
     limit: int = DEFAULT_LIMIT,
     now: datetime | None = None,
+    notify: Callable[[Sequence[Item]], object] | None = telegram.send_items,
 ) -> Path:
-    """Collect, store, pick up to `limit` unsent items, write the file, mark them sent.
+    """Collect, store, pick up to `limit` unsent items, write the file, mark them sent,
+    then pass them to `notify` (Telegram by default; a failure there is logged only).
 
     If the file for `day` already exists, return it without collecting or marking anything.
     """
@@ -152,4 +155,9 @@ def run_digest(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(render(picked, day), encoding="utf-8")
     store.mark_sent(item.key for item in picked)
+    if notify is not None:
+        try:
+            notify(picked)
+        except Exception:
+            log.exception("sending the digest failed")
     return path
