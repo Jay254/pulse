@@ -22,13 +22,32 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - run: uv sync --locked
 
-      # The database and past digests live on the `data` branch (see .relay/decisions/0002).
+      - name: Check data key
+        env:
+          PULSE_DATA_KEY: ${{ secrets.PULSE_DATA_KEY }}
+        run: |
+          if [ -z "$PULSE_DATA_KEY" ]; then
+            echo "::error::PULSE_DATA_KEY secret is not set"
+            exit 1
+          fi
+
+      # The database and past digests live on the `data` branch, encrypted with PULSE_DATA_KEY
+      # (see .relay/decisions/0002).
       - name: Restore data branch
+        env:
+          PULSE_DATA_KEY: ${{ secrets.PULSE_DATA_KEY }}
         run: |
           mkdir -p state
           if git ls-remote --exit-code --heads origin data > /dev/null; then
             git fetch --depth=1 origin data
-            git archive FETCH_HEAD | tar -x -C state
+            if git cat-file -e FETCH_HEAD:state.tar.gz.enc 2> /dev/null; then
+              git show FETCH_HEAD:state.tar.gz.enc \
+                | openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:PULSE_DATA_KEY \
+                | tar -xz -C state
+            else
+              # One-time migration from the earlier unencrypted layout.
+              git archive FETCH_HEAD | tar -x -C state
+            fi
           fi
 
       - name: Build and send digest
@@ -37,15 +56,21 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: uv run pulse digest --db state/pulse.db --out state/digests
 
-      # Replace the data branch with one commit holding the current files, so its history
+      # Replace the data branch with one commit holding the encrypted files, so its history
       # does not grow by one database copy per day.
       - name: Save data branch
         env:
+          PULSE_DATA_KEY: ${{ secrets.PULSE_DATA_KEY }}
           GIT_INDEX_FILE: ${{ runner.temp }}/data.index
         run: |
+          out="$RUNNER_TEMP/data-out"
+          mkdir -p "$out"
+          tar -czf - -C state . \
+            | openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -pass env:PULSE_DATA_KEY \
+              -out "$out/state.tar.gz.enc"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git --work-tree=state add -A
+          git --work-tree="$out" add -A
           tree="$(git write-tree)"
           commit="$(git commit-tree "$tree" -m "Update data for $(date -u +%F)")"
           git push --force origin "$commit:refs/heads/data"
