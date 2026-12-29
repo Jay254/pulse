@@ -26,18 +26,44 @@ STORIES = {
     3: {"id": 3, "type": "story", "dead": True, "title": "Dead"},
     4: {"id": 4, "deleted": True},
     5: {"id": 5, "type": "comment", "text": "hi"},
+    6: {
+        "id": 6,
+        "type": "story",
+        "title": "Best",
+        "url": "https://example.com/best",
+    },
+    7: {
+        "id": 7,
+        "type": "story",
+        "title": "New",
+        "url": "https://example.com/new",
+    },
 }
 
+LIST_NAMES = ("topstories.json", "beststories.json", "newstories.json")
 
-def make_client(calls: list[str] | None = None) -> httpx.Client:
+
+def make_client(
+    calls: list[str] | None = None,
+    lists: dict[str, list[int]] | None = None,
+    stories: dict[int, dict] | None = None,
+) -> httpx.Client:
+    lists = lists or {
+        "topstories.json": list(STORIES),
+        "beststories.json": [],
+        "newstories.json": [],
+    }
+    stories = stories or STORIES
+
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if calls is not None:
             calls.append(path)
-        if path.endswith("topstories.json"):
-            return httpx.Response(200, json=list(STORIES))
-        story_id = int(path.rsplit("/", 1)[1].removesuffix(".json"))
-        return httpx.Response(200, json=STORIES[story_id])
+        name = path.rsplit("/", 1)[-1]
+        if name in lists:
+            return httpx.Response(200, json=lists[name])
+        story_id = int(name.removesuffix(".json"))
+        return httpx.Response(200, json=stories[story_id])
 
     return httpx.Client(transport=httpx.MockTransport(handler))
 
@@ -59,13 +85,13 @@ def test_story_without_url_uses_hn_link():
 
 def test_dead_deleted_and_non_story_skipped():
     items = fetch_top(client=make_client())
-    assert [i.title for i in items] == ["A", "Ask HN: Q"]
+    assert [i.title for i in items] == ["A", "Ask HN: Q", "Best", "New"]
 
 
 def test_limit_respected():
     calls: list[str] = []
     fetch_top(limit=2, client=make_client(calls))
-    assert len(calls) == 3  # topstories + 2 items
+    assert len(calls) == 5  # three lists + 2 items
 
 
 def test_fills_limit_past_dead_and_deleted():
@@ -84,9 +110,10 @@ def test_fills_limit_past_dead_and_deleted():
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         calls.append(path)
-        if path.endswith("topstories.json"):
-            return httpx.Response(200, json=ids)
-        story_id = int(path.rsplit("/", 1)[1].removesuffix(".json"))
+        name = path.rsplit("/", 1)[-1]
+        if name in LIST_NAMES:
+            return httpx.Response(200, json=ids if name == "topstories.json" else [])
+        story_id = int(name.removesuffix(".json"))
         return httpx.Response(200, json={**STORIES, **extra}[story_id])
 
     items = fetch_top(limit=2, client=httpx.Client(transport=httpx.MockTransport(handler)))
@@ -97,9 +124,10 @@ def test_fills_limit_past_dead_and_deleted():
 def test_failed_story_is_skipped(caplog):
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        if path.endswith("topstories.json"):
-            return httpx.Response(200, json=[1, 99, 2])
-        story_id = int(path.rsplit("/", 1)[1].removesuffix(".json"))
+        name = path.rsplit("/", 1)[-1]
+        if name in LIST_NAMES:
+            return httpx.Response(200, json=[1, 99, 2] if name == "topstories.json" else [])
+        story_id = int(name.removesuffix(".json"))
         if story_id == 99:
             return httpx.Response(500)
         return httpx.Response(200, json=STORIES[story_id])
@@ -115,9 +143,10 @@ def test_failed_story_is_skipped(caplog):
 def test_timed_out_story_is_skipped(caplog):
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        if path.endswith("topstories.json"):
-            return httpx.Response(200, json=[1, 99, 2])
-        story_id = int(path.rsplit("/", 1)[1].removesuffix(".json"))
+        name = path.rsplit("/", 1)[-1]
+        if name in LIST_NAMES:
+            return httpx.Response(200, json=[1, 99, 2] if name == "topstories.json" else [])
+        story_id = int(name.removesuffix(".json"))
         if story_id == 99:
             raise httpx.ReadTimeout("timed out")
         return httpx.Response(200, json=STORIES[story_id])
@@ -130,7 +159,68 @@ def test_timed_out_story_is_skipped(caplog):
     assert any("99" in message for message in warned)
 
 
-def test_topstories_failure_raises():
+def test_reads_top_best_and_new_lists():
+    calls: list[str] = []
+    lists = {
+        "topstories.json": [1],
+        "beststories.json": [6],
+        "newstories.json": [7],
+    }
+    items = fetch_top(client=make_client(calls, lists=lists))
+    assert [item.title for item in items] == ["A", "Best", "New"]
+    assert any(path.endswith("topstories.json") for path in calls)
+    assert any(path.endswith("beststories.json") for path in calls)
+    assert any(path.endswith("newstories.json") for path in calls)
+
+
+def test_deduplicates_ids_across_lists():
+    calls: list[str] = []
+    lists = {
+        "topstories.json": [1, 2],
+        "beststories.json": [2, 6],
+        "newstories.json": [1, 7],
+    }
+    items = fetch_top(client=make_client(calls, lists=lists))
+    assert [item.title for item in items] == ["A", "Ask HN: Q", "Best", "New"]
+    assert sum(path.endswith("/1.json") for path in calls) == 1
+    assert sum(path.endswith("/2.json") for path in calls) == 1
+
+
+def test_merged_limit_stops_before_later_lists_are_fetched():
+    calls: list[str] = []
+    lists = {
+        "topstories.json": [1, 2],
+        "beststories.json": [6],
+        "newstories.json": [7],
+    }
+    items = fetch_top(limit=2, client=make_client(calls, lists=lists))
+    assert [item.title for item in items] == ["A", "Ask HN: Q"]
+    assert not any(path.endswith("/6.json") for path in calls)
+    assert not any(path.endswith("/7.json") for path in calls)
+
+
+def test_failed_list_is_skipped(caplog):
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        name = path.rsplit("/", 1)[-1]
+        if name == "topstories.json":
+            return httpx.Response(500)
+        if name == "beststories.json":
+            return httpx.Response(200, json=[6])
+        if name == "newstories.json":
+            return httpx.Response(200, json=[7])
+        story_id = int(name.removesuffix(".json"))
+        return httpx.Response(200, json=STORIES[story_id])
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with caplog.at_level(logging.WARNING, logger="pulse.collectors.hn"):
+        items = fetch_top(client=client)
+    assert [item.title for item in items] == ["Best", "New"]
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("topstories" in message for message in warned)
+
+
+def test_story_list_failure_raises():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500)
 

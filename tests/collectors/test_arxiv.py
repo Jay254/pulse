@@ -57,3 +57,14 @@ def test_one_request_sorted_by_submission_date():
     assert request.url.params["sortBy"] == "submittedDate"
     assert request.url.params["sortOrder"] == "descending"
     assert request.headers["user-agent"] == "pulse/0.1"
+
+
+def test_default_categories_and_max_results():
+    calls: list[httpx.Request] = []
+    fetch_recent(client=make_client(calls))
+    assert len(calls) == 1
+    request = calls[0]
+    assert request.url.params["search_query"] == (
+        "cat:cs.LG OR cat:cs.AI OR cat:cs.CL OR cat:stat.ML OR cat:cs.CV"
+    )
+    assert request.url.params["max_results"] == "200"

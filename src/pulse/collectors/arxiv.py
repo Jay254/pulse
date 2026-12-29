@@ -16,8 +16,8 @@ _NS = {"atom": _ATOM}
 
 
 def fetch_recent(
-    categories: tuple[str, ...] = ("cs.LG", "cs.AI", "cs.CL"),
-    max_results: int = 50,
+    categories: tuple[str, ...] = ("cs.LG", "cs.AI", "cs.CL", "stat.ML", "cs.CV"),
+    max_results: int = 200,
     client: httpx.Client | None = None,
 ) -> list[Item]:
     """Return recent papers in `categories`, newest submission first (at most `max_results`)."""

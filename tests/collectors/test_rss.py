@@ -74,8 +74,11 @@ def test_broken_feeds_do_not_fail_others(caplog):
 def test_load_feeds_reads_starter_list():
     feeds = load_feeds()
     assert DEFAULT_FEEDS_PATH.name == "feeds.toml"
-    assert len(feeds) == 4
+    assert len(feeds) == 27
+    assert len(feeds) == len(set(feeds))
     assert "https://simonwillison.net/atom/everything/" in feeds
+    assert "https://openai.com/news/rss.xml" in feeds
+    assert "https://importai.substack.com/feed" in feeds
 
 
 def test_load_feeds_custom_path(tmp_path):
