@@ -181,22 +181,28 @@ def test_deduplicates_ids_across_lists():
         "newstories.json": [1, 7],
     }
     items = fetch_top(client=make_client(calls, lists=lists))
-    assert [item.title for item in items] == ["A", "Ask HN: Q", "Best", "New"]
+    assert [item.title for item in items] == ["A", "Ask HN: Q", "New", "Best"]
     assert sum(path.endswith("/1.json") for path in calls) == 1
     assert sum(path.endswith("/2.json") for path in calls) == 1
 
 
-def test_merged_limit_stops_before_later_lists_are_fetched():
-    calls: list[str] = []
-    lists = {
-        "topstories.json": [1, 2],
-        "beststories.json": [6],
-        "newstories.json": [7],
+def test_round_robin_lets_each_list_contribute():
+    extra = {
+        n: {
+            "id": n,
+            "type": "story",
+            "title": f"S{n}",
+            "url": f"https://example.com/{n}",
+        }
+        for n in range(10, 20)
     }
-    items = fetch_top(limit=2, client=make_client(calls, lists=lists))
-    assert [item.title for item in items] == ["A", "Ask HN: Q"]
-    assert not any(path.endswith("/6.json") for path in calls)
-    assert not any(path.endswith("/7.json") for path in calls)
+    lists = {
+        "topstories.json": [10, 11, 12, 13, 14, 15],
+        "beststories.json": [16, 17],
+        "newstories.json": [18, 19],
+    }
+    items = fetch_top(limit=6, client=make_client(lists=lists, stories=extra))
+    assert [item.title for item in items] == ["S10", "S16", "S18", "S11", "S17", "S19"]
 
 
 def test_failed_list_is_skipped(caplog):
