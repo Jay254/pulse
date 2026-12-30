@@ -1,9 +1,13 @@
 import shutil
+import sqlite3
 import subprocess
+from datetime import UTC, datetime
 
 import pytest
 
 from pulse import sync
+from pulse.models import Item
+from pulse.store import Store
 
 pytestmark = pytest.mark.skipif(not shutil.which("openssl"), reason="openssl not installed")
 
@@ -49,22 +53,83 @@ def test_push_then_pull_round_trip_is_encrypted(repo):
     assert (other / "pulse.db").read_text() == "db v1"
 
 
-def test_push_refuses_when_data_changed_since_pull(repo):
+def make_db(path, items, feedback=()):
+    with Store(path) as store:
+        store.upsert([Item(url=u, title=u, text="", source="hn") for u in items])
+        for key, rating, at in feedback:
+            store.add_feedback(key, rating, "calibrate", at)
+
+
+def feedback_rows(path):
+    db = sqlite3.connect(path)
+    try:
+        return sorted(db.execute("SELECT item_key, rating, created_at FROM feedback").fetchall())
+    finally:
+        db.close()
+
+
+def test_push_after_data_moved_merges_local_feedback(repo):
     work, _ = repo
     state = work / "state"
     sync.pull(state)
-    (state / "pulse.db").write_text("mine")
+    make_db(state / "pulse.db", ["https://example.com/a"])
     sync.push(state)
+    sync.pull(state)
+    key_a = Item(url="https://example.com/a", title="a", text="", source="hn").key
+    t1, t2 = datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 2, tzinfo=UTC)
+    with Store(state / "pulse.db") as store:
+        store.add_feedback(key_a, 1, "calibrate", t1)
+        store.add_feedback("missing-key", -1, "calibrate", t2)  # item absent remotely
 
-    sync.pull(state)  # recorded sha is now the first push
-    digest = work / "digest-run"
+    digest = work / "digest-run"  # a digest run moves data and adds an item
     sync.pull(digest)
-    (digest / "pulse.db").write_text("digest")
-    sync.push(digest)  # a digest run moves data
+    make_db(digest / "pulse.db", ["https://example.com/b"], [])
+    sync.push(digest)
 
-    (state / "pulse.db").write_text("stale edit")
-    with pytest.raises(sync.SyncError, match="pull` again"):
-        sync.push(state)
+    sha = sync.push(state)
+    assert sha == sync.remote_sha()
+    check = work / "check"
+    sync.pull(check)
+    rows = feedback_rows(check / "pulse.db")
+    assert [(r[0], r[1]) for r in rows] == [(key_a, 1)]
+    with Store(check / "pulse.db") as store:
+        assert len(store.unrated()) == 1  # the digest run's item b is kept
+    # the local state was replaced by the merged result and can push again
+    assert feedback_rows(state / "pulse.db") == rows
+    assert (state / "pulse.db.bak").exists()
+
+
+def test_merge_does_not_duplicate_rows_already_present(repo):
+    work, _ = repo
+    state = work / "state"
+    sync.pull(state)
+    key = Item(url="https://example.com/a", title="a", text="", source="hn").key
+    at = datetime(2026, 1, 1, tzinfo=UTC)
+    make_db(state / "pulse.db", ["https://example.com/a"], [(key, 1, at)])
+    sync.push(state)
+    other = work / "other"
+    sync.pull(other)
+    sync.push(other)  # moves data with identical content
+    sync.push(state)
+    check = work / "check"
+    sync.pull(check)
+    assert len(feedback_rows(check / "pulse.db")) == 1
+
+
+def test_pull_backs_up_existing_database(repo):
+    work, _ = repo
+    state = work / "state"
+    sync.pull(state)
+    (state / "pulse.db").write_text("remote db")
+    sync.push(state)
+    (state / "pulse.db").write_text("unsynced local db")
+    sync.pull(state)
+    assert (state / "pulse.db").read_text() == "remote db"
+    assert (state / "pulse.db.bak").read_text() == "unsynced local db"
+    # the backup is never packed into the branch
+    other = work / "other"
+    sync.pull(other)
+    assert not (other / "pulse.db.bak").exists()
 
 
 def test_push_without_pull_and_without_key(repo, monkeypatch):
