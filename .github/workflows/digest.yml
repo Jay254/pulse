@@ -48,8 +48,10 @@ jobs:
           PULSE_DATA_KEY: ${{ secrets.PULSE_DATA_KEY }}
         run: |
           mkdir -p state
+          restored=""
           if git ls-remote --exit-code --heads origin data > /dev/null; then
             git fetch --depth=1 origin data
+            restored="$(git rev-parse FETCH_HEAD)"
             if git cat-file -e FETCH_HEAD:state.tar.gz.enc 2> /dev/null; then
               git show FETCH_HEAD:state.tar.gz.enc \
                 | openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:PULSE_DATA_KEY \
@@ -59,6 +61,8 @@ jobs:
               git archive FETCH_HEAD | tar -x -C state
             fi
           fi
+          # Saved so the push below fails if someone else updated the branch meanwhile.
+          echo "DATA_RESTORED=$restored" >> "$GITHUB_ENV"
 
       - name: Build and send digest
         env:
@@ -94,4 +98,11 @@ jobs:
           git --work-tree="$out" add -A
           tree="$(git write-tree)"
           commit="$(git commit-tree "$tree" -m "Update data for $(date -u +%F)")"
-          git push --force origin "$commit:refs/heads/data"
+          # The lease rejects the push if the branch moved since the restore (for example a
+          # local `pulse sync push` of ratings), so this run never overwrites newer data.
+          # An empty value means the branch must not exist yet.
+          if ! git push --force-with-lease="refs/heads/data:$DATA_RESTORED" origin \
+              "$commit:refs/heads/data"; then
+            echo "::error::data branch changed during this run; not overwriting it"
+            exit 1
+          fi
