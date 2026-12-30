@@ -10,7 +10,7 @@ from pathlib import Path
 
 from pulse.models import Item
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA_V1 = """
 CREATE TABLE items (
@@ -25,6 +25,17 @@ CREATE TABLE items (
     sources       TEXT NOT NULL
 );
 CREATE INDEX items_unsent ON items (sent_at, published_at);
+"""
+
+_SCHEMA_V2 = """
+CREATE TABLE feedback (
+    id         INTEGER PRIMARY KEY,
+    item_key   TEXT NOT NULL REFERENCES items (key),
+    rating     INTEGER NOT NULL CHECK (rating IN (-1, 1)),
+    context    TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX feedback_item ON feedback (item_key);
 """
 
 
@@ -66,6 +77,9 @@ class Store:
         if version < 1:
             with self._db:
                 self._db.executescript(f"BEGIN;{_SCHEMA_V1}PRAGMA user_version = 1;COMMIT;")
+        if version < 2:
+            with self._db:
+                self._db.executescript(f"BEGIN;{_SCHEMA_V2}PRAGMA user_version = 2;COMMIT;")
 
     def upsert(self, items: Iterable[Item]) -> int:
         """Insert new items and add new sources to existing ones.
@@ -109,6 +123,44 @@ class Store:
         row = self._db.execute("SELECT sources FROM items WHERE key = ?", (key,)).fetchone()
         return json.loads(row["sources"]) if row else []
 
+    def _item(self, r: sqlite3.Row) -> Item:
+        sources = json.loads(r["sources"])
+        return Item(
+            source=sources[0],
+            sources=tuple(sources),
+            url=r["url"],
+            title=r["title"],
+            text=r["text"],
+            author=r["author"],
+            published_at=_from_iso(r["published_at"]),
+            fetched_at=datetime.fromisoformat(r["first_seen_at"]),
+        )
+
+    def unrated(self) -> list[Item]:
+        """Items with no feedback row, newest first."""
+        rows = self._db.execute(
+            "SELECT * FROM items WHERE key NOT IN (SELECT item_key FROM feedback)"
+            " ORDER BY COALESCE(published_at, first_seen_at) DESC, key"
+        ).fetchall()
+        return [self._item(r) for r in rows]
+
+    def add_feedback(self, key: str, rating: int, context: str, at: datetime | None = None) -> None:
+        """Record a rating (1 like, -1 dislike) for a stored item."""
+        with self._db:
+            self._db.execute(
+                "INSERT INTO feedback (item_key, rating, context, created_at) VALUES (?, ?, ?, ?)",
+                (key, rating, context, _to_iso(at or datetime.now(UTC))),
+            )
+
+    def feedback_count(self, context: str | None = None) -> int:
+        if context is None:
+            row = self._db.execute("SELECT COUNT(*) FROM feedback").fetchone()
+        else:
+            row = self._db.execute(
+                "SELECT COUNT(*) FROM feedback WHERE context = ?", (context,)
+            ).fetchone()
+        return row[0]
+
     def unsent(self, limit: int) -> list[Item]:
         """Items not yet sent, newest first.
 
@@ -121,19 +173,7 @@ class Store:
             " ORDER BY COALESCE(published_at, first_seen_at) DESC, key LIMIT ?",
             (limit,),
         ).fetchall()
-        return [
-            Item(
-                source=json.loads(r["sources"])[0],
-                sources=tuple(json.loads(r["sources"])),
-                url=r["url"],
-                title=r["title"],
-                text=r["text"],
-                author=r["author"],
-                published_at=_from_iso(r["published_at"]),
-                fetched_at=datetime.fromisoformat(r["first_seen_at"]),
-            )
-            for r in rows
-        ]
+        return [self._item(r) for r in rows]
 
     def mark_sent(self, keys: Iterable[str], at: datetime | None = None) -> None:
         """Record that items were sent. Already sent items keep their first `sent_at`."""
