@@ -76,10 +76,13 @@ def test_push_after_data_moved_merges_local_feedback(repo):
     sync.push(state)
     sync.pull(state)
     key_a = Item(url="https://example.com/a", title="a", text="", source="hn").key
+    key_local = Item(url="https://example.com/local", title="l", text="", source="hn").key
     t1, t2 = datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 2, tzinfo=UTC)
     with Store(state / "pulse.db") as store:
         store.add_feedback(key_a, 1, "calibrate", t1)
-        store.add_feedback("missing-key", -1, "calibrate", t2)  # item absent remotely
+        # an item collected locally by calibrate, absent from the digest run's data
+        store.upsert([Item(url="https://example.com/local", title="l", text="", source="hn")])
+        store.add_feedback(key_local, -1, "calibrate", t2)
 
     digest = work / "digest-run"  # a digest run moves data and adds an item
     sync.pull(digest)
@@ -91,12 +94,39 @@ def test_push_after_data_moved_merges_local_feedback(repo):
     check = work / "check"
     sync.pull(check)
     rows = feedback_rows(check / "pulse.db")
-    assert [(r[0], r[1]) for r in rows] == [(key_a, 1)]
+    assert sorted((r[0], r[1]) for r in rows) == sorted([(key_a, 1), (key_local, -1)])
     with Store(check / "pulse.db") as store:
         assert len(store.unrated()) == 1  # the digest run's item b is kept
+    db = sqlite3.connect(check / "pulse.db")
+    try:
+        assert db.execute("SELECT title FROM items WHERE key = ?", (key_local,)).fetchone() == (
+            "l",
+        )
+    finally:
+        db.close()
     # the local state was replaced by the merged result and can push again
     assert feedback_rows(state / "pulse.db") == rows
     assert (state / "pulse.db.bak").exists()
+
+
+def test_push_refuses_when_rated_item_is_in_neither_database(repo):
+    work, _ = repo
+    state = work / "state"
+    sync.pull(state)
+    make_db(state / "pulse.db", ["https://example.com/a"])
+    sync.push(state)
+    sync.pull(state)
+    with Store(state / "pulse.db") as store:
+        store.add_feedback("ghost-key", 1, "calibrate")
+    other = work / "other"
+    sync.pull(other)
+    sync.push(other)  # moves data
+    moved = sync.remote_sha()
+
+    with pytest.raises(sync.SyncError, match="ghost-key"):
+        sync.push(state)
+    assert sync.remote_sha() == moved
+    assert [r[0] for r in feedback_rows(state / "pulse.db")] == ["ghost-key"]
 
 
 def test_merge_does_not_duplicate_rows_already_present(repo):

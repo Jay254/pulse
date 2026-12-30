@@ -96,11 +96,28 @@ def pull(state: Path | str = "state") -> str:
     return sha
 
 
+def _copy_item(local: sqlite3.Connection, remote: sqlite3.Connection, key: str) -> None:
+    """Make sure `remote` has the item `key`, copying it from `local` if needed.
+
+    Raises `SyncError` if neither database has the item.
+    """
+    if remote.execute("SELECT 1 FROM items WHERE key = ?", (key,)).fetchone():
+        return
+    cursor = local.execute("SELECT * FROM items WHERE key = ?", (key,))
+    row = cursor.fetchone()
+    if row is None:
+        raise SyncError(f"rated item {key} is in neither database: nothing was changed")
+    columns = ", ".join(d[0] for d in cursor.description)
+    marks = ", ".join("?" * len(row))
+    remote.execute(f"INSERT OR IGNORE INTO items ({columns}) VALUES ({marks})", row)
+
+
 def _merge_feedback(local_db: Path, remote_db: Path) -> int:
     """Copy feedback rows from `local_db` that `remote_db` lacks; return how many.
 
-    Rows match on (item_key, rating, created_at). Rows whose item is not in `remote_db`
-    are skipped.
+    Rows match on (item_key, rating, created_at). A row's item is copied from `local_db`
+    when `remote_db` lacks it. If the item is in neither, `SyncError` is raised and
+    `remote_db` is left unchanged.
     """
     if not local_db.exists() or not remote_db.exists():
         return 0
@@ -120,9 +137,9 @@ def _merge_feedback(local_db: Path, remote_db: Path) -> int:
                     "SELECT 1 FROM feedback WHERE item_key = ? AND rating = ? AND created_at = ?",
                     (key, rating, at),
                 ).fetchone()
-                has_item = remote.execute("SELECT 1 FROM items WHERE key = ?", (key,)).fetchone()
-                if known or not has_item:
+                if known:
                     continue
+                _copy_item(local, remote, key)
                 remote.execute(
                     "INSERT INTO feedback (item_key, rating, context, created_at)"
                     " VALUES (?, ?, ?, ?)",
