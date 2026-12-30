@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import random
 import re
+import secrets
 import time
 from collections.abc import Callable, Sequence
 from urllib.parse import urlsplit
@@ -107,12 +108,12 @@ class Bot:
         except httpx.HTTPError as exc:
             raise RuntimeError(f"telegram {method} failed: {type(exc).__name__}") from None
 
-    def send_item(self, item: Item, ticket: int) -> None:
+    def send_item(self, item: Item, session: str, ticket: int) -> None:
         buttons = [
             [
-                {"text": "Like", "callback_data": f"like:{ticket}"},
-                {"text": "Dislike", "callback_data": f"dislike:{ticket}"},
-                {"text": "Skip", "callback_data": f"skip:{ticket}"},
+                {"text": "Like", "callback_data": f"like:{session}:{ticket}"},
+                {"text": "Dislike", "callback_data": f"dislike:{session}:{ticket}"},
+                {"text": "Skip", "callback_data": f"skip:{session}:{ticket}"},
             ]
         ]
         self._call(
@@ -161,7 +162,10 @@ def run_session(
     pool = store.unrated()
     shown: list[Item] = []
     rated = 0
-    offset = 0
+    session = secrets.token_hex(4)  # buttons from earlier sessions carry another id
+    # Skip updates queued before the session started: offset -1 returns only the newest one.
+    queued = bot.poll(-1, 0)
+    offset = max((u.get("update_id", 0) for u in queued), default=-1) + 1
     ticket = 0
     current: Item | None = None
     try:
@@ -172,7 +176,7 @@ def run_session(
                     out("No unrated items left.")
                     break
                 ticket += 1
-                bot.send_item(current, ticket)
+                bot.send_item(current, session, ticket)
                 shown.append(current)
             wait = max(1, min(POLL_TIMEOUT, int(deadline - clock())))
             for update in bot.poll(offset, wait):
@@ -181,9 +185,10 @@ def run_session(
                 if not callback or not bot.is_owner(callback):
                     continue
                 bot.answer(callback.get("id", ""))
-                action, _, number = str(callback.get("data", "")).partition(":")
-                if number != str(ticket) or action not in (*_RATINGS, "skip"):
-                    continue  # a button from an earlier item
+                action, _, rest = str(callback.get("data", "")).partition(":")
+                sid, _, number = rest.partition(":")
+                if sid != session or number != str(ticket) or action not in (*_RATINGS, "skip"):
+                    continue  # a button from an earlier item or session
                 if action in _RATINGS:
                     store.add_feedback(current.key, _RATINGS[action], CONTEXT)
                     rated += 1

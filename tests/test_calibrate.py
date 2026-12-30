@@ -1,3 +1,4 @@
+import json
 import random
 
 import httpx
@@ -72,36 +73,46 @@ def test_uncertainty_mixes_in_random_picks():
 class FakeTelegram:
     """Mock Telegram: each sent message is answered by the next scripted button press."""
 
-    def __init__(self, presses):
+    def __init__(self, presses, queued=(), stale=()):
         self.presses = list(presses)
+        self.stale = list(stale)  # callback data injected before the first real press
         self.sent = []
-        self.updates = []
-        self.n = 0
+        self.updates = list(queued)
+        self.uid = max((u["update_id"] for u in queued), default=0)
+
+    def _add(self, data, chat=42):
+        self.uid += 1
+        self.updates.append(
+            {
+                "update_id": self.uid,
+                "callback_query": {
+                    "id": str(self.uid),
+                    "data": data,
+                    "message": {"chat": {"id": chat}},
+                },
+            }
+        )
 
     def handler(self, request):
         method = request.url.path.rsplit("/", 1)[1]
-        body = httpx.Request("POST", "http://x", content=request.content).content
-        import json
-
-        payload = json.loads(body)
+        payload = json.loads(request.content)
         if method == "sendMessage":
             self.sent.append(payload)
-            self.n += 1
+            while self.stale:
+                self._add(self.stale.pop(0))
             if self.presses:
                 action = self.presses.pop(0)
-                self.updates.append(
-                    {
-                        "update_id": self.n,
-                        "callback_query": {
-                            "id": str(self.n),
-                            "data": f"{action}:{self.n}",
-                            "message": {"chat": {"id": 42}},
-                        },
-                    }
+                buttons = payload["reply_markup"]["inline_keyboard"][0]
+                data = next(
+                    b["callback_data"] for b in buttons if b["callback_data"].startswith(action)
                 )
+                self._add(data)
             return httpx.Response(200, json={"ok": True, "result": {}})
         if method == "getUpdates":
-            out = [u for u in self.updates if u["update_id"] >= payload["offset"]]
+            if payload["offset"] == -1:
+                out = self.updates[-1:]
+            else:
+                out = [u for u in self.updates if u["update_id"] >= payload["offset"]]
             return httpx.Response(200, json={"ok": True, "result": out})
         return httpx.Response(200, json={"ok": True, "result": True})
 
@@ -141,19 +152,39 @@ def test_loop_stops_at_time_limit(tmp_path):
     assert len(fake.sent) <= 4
 
 
-def test_loop_ignores_stale_and_foreign_presses(tmp_path):
+def test_loop_ignores_foreign_presses(tmp_path):
     fake = FakeTelegram(["like"])
     client = httpx.Client(transport=httpx.MockTransport(fake.handler))
-    foreign = {
-        "update_id": 0,
-        "callback_query": {"id": "z", "data": "like:1", "message": {"chat": {"id": 7}}},
-    }
-    fake.updates.append(foreign)
     with Store(tmp_path / "p.db") as store:
         store.upsert([make(1)])
+        fake._add("like:abcd:1", chat=7)
+        fake.updates.insert(0, fake.updates.pop())  # arrives before the session starts
+        fake.presses = ["like"]
         count = run_session(store, Bot("T", "42", client), 30, out=lambda _: None)
         assert count == 1
         assert store.feedback_count("calibrate") == 1
+
+
+def test_loop_ignores_callbacks_from_an_earlier_session(tmp_path):
+    # Queued before the session starts: skipped by the initial offset -1 poll.
+    queued = [
+        {
+            "update_id": 5,
+            "callback_query": {
+                "id": "q",
+                "data": "like:oldsid:1",
+                "message": {"chat": {"id": 42}},
+            },
+        }
+    ]
+    # Arrives during the session with the right ticket but another session id.
+    fake = FakeTelegram(["skip"], queued=queued, stale=["like:oldsid:1"])
+    client = httpx.Client(transport=httpx.MockTransport(fake.handler))
+    with Store(tmp_path / "p.db") as store:
+        store.upsert([make(1)])
+        count = run_session(store, Bot("T", "42", client), 30, out=lambda _: None)
+        assert count == 0
+        assert store.feedback_count("calibrate") == 0
 
 
 def test_rated_items_leave_the_pool(tmp_path):
